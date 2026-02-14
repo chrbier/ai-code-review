@@ -43,5 +43,6 @@ runs:
         INPUT_MODEL: ${{ inputs.model }}
         INPUT_FAIL_ON: ${{ inputs.fail_on }}
         INPUT_CREATE_FIX_PRS: ${{ inputs.create_fix_prs }}
+        PYTHONPATH: ${{ github.action_path }}
       run: python -m src --action-path ${{ github.action_path }}
       working-directory: ${{ github.workspace }}

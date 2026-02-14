@@ -24,7 +24,7 @@ jobs:
 
       # Replace <owner> with your GitHub username or org
       - name: Run AI Code Review
-        uses: <owner>/ai-code-review@main
+        uses: chrbier/ai-code-review@main
         with:
           openai_api_key: ${{ secrets.OPENAI_API_KEY }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
