@@ -6,7 +6,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.models import Finding, ReviewResponse, Severity
-from src.reviewer import _filter_files, _split_diff_by_file, load_config
+from src.reviewer import (
+    _build_review_payload,
+    _filter_files,
+    _read_file_contents,
+    _split_diff_by_file,
+    load_config,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -116,7 +122,7 @@ class TestConfig:
     def test_default_config(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
         config = load_config()
-        assert config["model"] == "gpt-4o"
+        assert config["model"] == "gpt-5-codex"
         assert config["fail_on"] == "critical"
 
     def test_custom_config(self, tmp_path, monkeypatch):
@@ -126,6 +132,60 @@ class TestConfig:
         config = load_config()
         assert config["model"] == "gpt-4o-mini"
         assert config["fail_on"] == "warning"
+
+
+# ---------------------------------------------------------------------------
+# Review payload building
+# ---------------------------------------------------------------------------
+
+class TestBuildReviewPayload:
+    def test_combines_diff_and_content(self):
+        files = ["app.py"]
+        diffs = {"app.py": "+import os\n"}
+        contents = {"app.py": "import os\nprint('hello')\n"}
+        payload = _build_review_payload(files, diffs, contents)
+        assert "## File: app.py" in payload
+        assert "### Diff" in payload
+        assert "+import os" in payload
+        assert "### Full file (post-change)" in payload
+        assert "print('hello')" in payload
+
+    def test_diff_only_no_content(self):
+        payload = _build_review_payload(
+            ["deleted.py"], {"deleted.py": "-old code"}, {}
+        )
+        assert "### Diff" in payload
+        assert "### Full file" not in payload
+
+    def test_multiple_files(self):
+        files = ["a.py", "b.js"]
+        diffs = {"a.py": "+x", "b.js": "+y"}
+        contents = {"a.py": "x", "b.js": "y"}
+        payload = _build_review_payload(files, diffs, contents)
+        assert "## File: a.py" in payload
+        assert "## File: b.js" in payload
+
+
+class TestReadFileContents:
+    def test_reads_existing_files(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "hello.py").write_text("print('hi')")
+        result = _read_file_contents(["hello.py"])
+        assert "hello.py" in result
+        assert "print('hi')" in result["hello.py"]
+
+    def test_skips_missing_files(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        result = _read_file_contents(["nonexistent.py"])
+        assert result == {}
+
+
+class TestFilterWorkflowPaths:
+    def test_skip_github_workflows(self):
+        files = [".github/workflows/ci.yml", "src/app.py"]
+        result = _filter_files(files, max_files=50)
+        assert ".github/workflows/ci.yml" not in result
+        assert "src/app.py" in result
 
 
 # ---------------------------------------------------------------------------

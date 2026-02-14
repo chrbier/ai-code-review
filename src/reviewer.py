@@ -21,7 +21,7 @@ from .openai_client import review_diff
 # ---------------------------------------------------------------------------
 
 DEFAULT_CONFIG = {
-    "model": "gpt-4o",
+    "model": "gpt-5-codex",
     "fail_on": "critical",
     "create_fix_prs": True,
     "review_rules": "all",
@@ -134,7 +134,41 @@ def _split_diff_by_file(diff_text: str) -> dict[str, str]:
 # Main entry point
 # ---------------------------------------------------------------------------
 
-MAX_DIFF_CHARS = 80_000  # rough token budget (~20k tokens)
+MAX_CONTEXT_CHARS = 120_000  # rough token budget (~30k tokens)
+
+
+def _read_file_contents(files: list[str]) -> dict[str, str]:
+    """Read the current (post-commit) content of each file."""
+    contents: dict[str, str] = {}
+    for filepath in files:
+        p = Path(filepath)
+        if not p.exists():
+            continue
+        try:
+            contents[filepath] = p.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+    return contents
+
+
+def _build_review_payload(
+    files: list[str],
+    file_diffs: dict[str, str],
+    file_contents: dict[str, str],
+) -> str:
+    """Combine diff + full file content into a single review payload."""
+    parts: list[str] = []
+    for f in files:
+        diff = file_diffs.get(f, "")
+        content = file_contents.get(f, "")
+        section = f"## File: {f}\n"
+        if diff:
+            section += f"\n### Diff\n```diff\n{diff}\n```\n"
+        if content:
+            ext = Path(f).suffix.lstrip(".")
+            section += f"\n### Full file (post-change)\n```{ext}\n{content}\n```\n"
+        parts.append(section)
+    return "\n".join(parts)
 
 
 def run() -> None:
@@ -162,32 +196,32 @@ def run() -> None:
 
     full_diff = get_commit_diff()
     file_diffs = _split_diff_by_file(full_diff)
+    file_contents = _read_file_contents(reviewable)
+    print(f"Read full content of {len(file_contents)} file(s) for context")
 
     # Review each file (or batch if small enough)
     all_findings: list[Finding] = []
     summaries: list[str] = []
 
     # Try to review as a single batch first
-    relevant_diff = "\n".join(
-        file_diffs[f] for f in reviewable if f in file_diffs
-    )
+    payload = _build_review_payload(reviewable, file_diffs, file_contents)
 
-    if len(relevant_diff) <= MAX_DIFF_CHARS:
-        print(f"\nReviewing all files in a single batch ({len(relevant_diff)} chars)...")
-        result = review_diff(relevant_diff, model=model)
+    if len(payload) <= MAX_CONTEXT_CHARS:
+        print(f"\nReviewing all files in a single batch ({len(payload)} chars)...")
+        result = review_diff(payload, model=model)
         all_findings.extend(result.findings)
         summaries.append(result.summary)
     else:
         # Chunk per file
         for filename in reviewable:
-            diff_chunk = file_diffs.get(filename)
-            if not diff_chunk:
+            file_payload = _build_review_payload(
+                [filename], file_diffs, file_contents
+            )
+            if len(file_payload) > MAX_CONTEXT_CHARS:
+                print(f"  Skipping {filename} (too large: {len(file_payload)} chars)")
                 continue
-            if len(diff_chunk) > MAX_DIFF_CHARS:
-                print(f"  Skipping {filename} (diff too large: {len(diff_chunk)} chars)")
-                continue
-            print(f"\nReviewing {filename} ({len(diff_chunk)} chars)...")
-            result = review_diff(diff_chunk, model=model)
+            print(f"\nReviewing {filename} ({len(file_payload)} chars)...")
+            result = review_diff(file_payload, model=model)
             all_findings.extend(result.findings)
             summaries.append(result.summary)
 

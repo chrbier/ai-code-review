@@ -38,9 +38,10 @@ def review_diff(
             {
                 "role": "user",
                 "content": (
-                    "Please review the following code diff and respond with "
-                    "a JSON object as specified.\n\n"
-                    f"```diff\n{diff_text}\n```"
+                    "Please review the following code changes and respond with "
+                    "a JSON object as specified. Each file section contains the "
+                    "diff and the full file content for context.\n\n"
+                    f"{diff_text}"
                 ),
             },
         ],
