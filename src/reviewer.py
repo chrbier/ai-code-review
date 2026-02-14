@@ -34,6 +34,10 @@ SKIP_EXTENSIONS = {
     ".woff", ".woff2", ".ttf", ".eot", ".map", ".min.js", ".min.css",
 }
 
+SKIP_PATHS = {
+    ".github/workflows",  # GITHUB_TOKEN cannot modify workflow files
+}
+
 
 def load_config() -> dict:
     """Load .ai-review.yml from repo root, falling back to defaults.
@@ -93,6 +97,8 @@ def _filter_files(files: list[str], max_files: int) -> list[str]:
     for f in files:
         ext = Path(f).suffix.lower()
         if ext in SKIP_EXTENSIONS:
+            continue
+        if any(f.startswith(sp) for sp in SKIP_PATHS):
             continue
         filtered.append(f)
         if len(filtered) >= max_files:
