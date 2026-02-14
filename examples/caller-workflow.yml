@@ -1,0 +1,34 @@
+# Copy this file to .github/workflows/ai-review.yml in your target repo.
+# The only requirement is the OPENAI_API_KEY secret in your repo settings.
+
+name: AI Code Review
+
+on:
+  push:
+    branches: [main]
+    # Add more branches as needed, e.g.: [main, develop]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2  # needed for git diff HEAD~1
+
+      # Replace <owner> with your GitHub username or org
+      - name: Run AI Code Review
+        uses: <owner>/ai-code-review@main
+        with:
+          openai_api_key: ${{ secrets.OPENAI_API_KEY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          # Optional overrides:
+          # model: gpt-4o-mini
+          # fail_on: warning
+          # create_fix_prs: "false"

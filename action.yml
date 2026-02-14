@@ -1,0 +1,47 @@
+name: "AI Code Review"
+description: "Automated code review using OpenAI GPT. Fails pipeline on critical findings, creates fix PRs for warnings."
+author: "chrbier"
+
+inputs:
+  openai_api_key:
+    description: "OpenAI API Key"
+    required: true
+  github_token:
+    description: "GitHub Token (for creating issues/PRs)"
+    required: true
+  model:
+    description: "OpenAI model to use"
+    required: false
+    default: "gpt-4o"
+  fail_on:
+    description: "Minimum severity to fail the pipeline (critical or warning)"
+    required: false
+    default: "critical"
+  create_fix_prs:
+    description: "Create fix PRs for warnings with suggested fixes"
+    required: false
+    default: "true"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install review tool dependencies
+      shell: bash
+      run: pip install -r ${{ github.action_path }}/requirements.txt
+
+    - name: Run AI Code Review
+      shell: bash
+      env:
+        OPENAI_API_KEY: ${{ inputs.openai_api_key }}
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        INPUT_MODEL: ${{ inputs.model }}
+        INPUT_FAIL_ON: ${{ inputs.fail_on }}
+        INPUT_CREATE_FIX_PRS: ${{ inputs.create_fix_prs }}
+      run: python -m src --action-path ${{ github.action_path }}
+      working-directory: ${{ github.workspace }}
