@@ -21,7 +21,7 @@ from .openai_client import review_diff
 # ---------------------------------------------------------------------------
 
 DEFAULT_CONFIG = {
-    "model": "gpt-5-codex",
+    "model": "gpt-5.2-codex",
     "fail_on": "critical",
     "create_fix_prs": True,
     "review_rules": "all",
