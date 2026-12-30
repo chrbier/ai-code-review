@@ -1,5 +1,5 @@
 name: "AI Code Review"
-description: "Automated code review using OpenAI GPT. Fails pipeline on critical findings, creates fix PRs for warnings."
+description: "Automated code review using OpenAI. Fails pipeline on critical findings, creates fix PRs for warnings."
 author: "chrbier"
 
 inputs:
@@ -10,9 +10,9 @@ inputs:
     description: "GitHub Token (for creating issues/PRs)"
     required: true
   model:
-    description: "OpenAI model to use"
+    description: "OpenAI model to use. Empty: model from .ai-review.yml, else the tool default."
     required: false
-    default: "gpt-4o"
+    default: ""
   fail_on:
     description: "Minimum severity to fail the pipeline (critical or warning)"
     required: false

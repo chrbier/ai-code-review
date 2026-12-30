@@ -29,6 +29,6 @@ jobs:
           openai_api_key: ${{ secrets.OPENAI_API_KEY }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
           # Optional overrides:
-          # model: gpt-4o-mini
+          # model: gpt-6.2-sol
           # fail_on: warning
           # create_fix_prs: "false"

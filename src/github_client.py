@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import uuid
@@ -29,6 +30,48 @@ def get_changed_files() -> list[str]:
         check=True,
     )
     return [f for f in result.stdout.strip().splitlines() if f]
+
+
+def get_pr_number() -> int | None:
+    """Number of the pull request this run belongs to, or None.
+
+    Read from the event payload GitHub Actions provides in GITHUB_EVENT_PATH.
+    """
+    if not os.environ.get("GITHUB_EVENT_NAME", "").startswith("pull_request"):
+        return None
+    event_path = os.environ.get("GITHUB_EVENT_PATH")
+    if not event_path:
+        return None
+    try:
+        with open(event_path, encoding="utf-8") as f:
+            event = json.load(f)
+    except (OSError, ValueError):
+        return None
+    number = (event.get("pull_request") or {}).get("number")
+    return int(number) if number else None
+
+
+def upsert_pr_comment(
+    pr_number: int,
+    body: str,
+    marker: str,
+    token: str | None = None,
+) -> str:
+    """Create the review comment on the PR, or update the previous one.
+
+    The comment carrying *marker* is reused, so each push updates one comment
+    instead of adding a new one. Needs `pull-requests: write`.
+    """
+    repo = _get_repo(token)
+    issue = repo.get_issue(pr_number)
+    for comment in issue.get_comments():
+        if marker in (comment.body or ""):
+            comment.edit(body)
+            print(f"  Updated PR comment: {comment.html_url}")
+            return comment.html_url
+    comment = issue.create_comment(body)
+    print(f"  Created PR comment: {comment.html_url}")
+    return comment.html_url
 
 
 def _get_github_client(token: str | None = None) -> Github:

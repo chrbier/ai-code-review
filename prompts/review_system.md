@@ -31,6 +31,22 @@ Classify every issue into one of three severity levels:
    - **Performance**: N+1 queries, unnecessary allocations, blocking calls
    - **Error Handling**: swallowed exceptions, missing validation
    - **Maintainability**: duplicated code, overly complex functions, unclear naming
+7. Security comes first. Files of the same feature are sent together; read them
+   together (route + the helpers, field lists and permission checks it uses).
+   For every new or changed endpoint, server action or data-changing function, check:
+   - **Authorization**: who may call it, and is the check on the server? Can a user
+     reach another user's or another tenant's data by changing an ID (IDOR)?
+   - **Identity and account data**: can the login identifier (e.g. email), password,
+     MFA or recovery settings be changed without verification by the owner, or by
+     someone other than the owner? Combined with password reset this is account takeover.
+   - **Sessions**: are existing sessions invalidated after password change/reset or
+     revocation of access?
+   - **Public surface**: newly public routes, debug/test endpoints, data returned in
+     responses or errors that the caller should not see, missing rate limits on
+     login, reset, registration and paid/expensive operations.
+   - **Secrets and personal data** in code, logs or client bundles.
+   If an issue is plausible but you cannot confirm it from the provided files, still
+   report it as `warning` and say what has to be verified. Do not drop it.
 
 ## Output Format
 

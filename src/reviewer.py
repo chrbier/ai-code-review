@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fnmatch
 import os
 import subprocess
 import sys
@@ -11,7 +12,9 @@ from .github_client import (
     create_fix_pr,
     get_changed_files,
     get_commit_diff,
+    get_pr_number,
     post_summary_issue,
+    upsert_pr_comment,
 )
 from .models import Finding, ReviewResponse, Severity
 from .openai_client import review_diff
@@ -21,12 +24,27 @@ from .openai_client import review_diff
 # ---------------------------------------------------------------------------
 
 DEFAULT_CONFIG = {
-    "model": "gpt-5.2-codex",
+    "model": "gpt-6.2-sol",
     "fail_on": "critical",
     "create_fix_prs": True,
     "review_rules": "all",
-    "max_files": 50,
+    "max_files": 300,
+    # Characters per request (diff + full files). ~4 chars per token.
+    "max_context_chars": 300_000,
     "language": "de",
+    # Free text appended to the system prompt: roles, trust boundaries,
+    # security rules of the target application.
+    "project_context": "",
+    # Only used for reasoning models (low | medium | high).
+    "reasoning_effort": "medium",
+    # Post the result as a single (updated) comment on the pull request.
+    "pr_comment": True,
+    # Glob patterns (fnmatch, "*" also matches "/"):
+    # skip_patterns: files not reviewed at all (e.g. generated code).
+    # diff_only_patterns: files sent without their full content, e.g. large
+    # translation files where only the changed lines matter.
+    "skip_patterns": [],
+    "diff_only_patterns": [],
 }
 
 SKIP_EXTENSIONS = {
@@ -38,12 +56,18 @@ SKIP_PATHS = {
     ".github/workflows",  # GITHUB_TOKEN cannot modify workflow files
 }
 
+# Leading path segments that say nothing about the feature area.
+_AREA_NOISE = {
+    "src", "app", "api", "lib", "libs", "__tests__", "tests", "test",
+    "components", "pages", "server", "client", "features", "modules",
+}
+
 
 def load_config() -> dict:
     """Load .ai-review.yml from repo root, falling back to defaults.
 
     Environment variables (INPUT_*) from the GitHub Action inputs take
-    highest priority.
+    highest priority, but only when they are set to a non-empty value.
     """
     config = dict(DEFAULT_CONFIG)
     config_path = Path(".ai-review.yml")
@@ -91,19 +115,31 @@ def _get_commit_sha() -> str:
     return result.stdout.strip()
 
 
+def _matches(path: str, patterns: list[str] | None) -> bool:
+    return any(fnmatch.fnmatch(path, p) for p in (patterns or []))
+
+
+def _is_reviewable(path: str, skip_patterns: list[str] | None = None) -> bool:
+    if Path(path).suffix.lower() in SKIP_EXTENSIONS:
+        return False
+    if any(path.startswith(sp) for sp in SKIP_PATHS):
+        return False
+    return not _matches(path, skip_patterns)
+
+
+def _split_reviewable(
+    files: list[str],
+    max_files: int,
+    skip_patterns: list[str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Return (files to review, reviewable files dropped by max_files)."""
+    reviewable = [f for f in files if _is_reviewable(f, skip_patterns)]
+    return reviewable[:max_files], reviewable[max_files:]
+
+
 def _filter_files(files: list[str], max_files: int) -> list[str]:
     """Exclude binary / non-reviewable files and cap the count."""
-    filtered = []
-    for f in files:
-        ext = Path(f).suffix.lower()
-        if ext in SKIP_EXTENSIONS:
-            continue
-        if any(f.startswith(sp) for sp in SKIP_PATHS):
-            continue
-        filtered.append(f)
-        if len(filtered) >= max_files:
-            break
-    return filtered
+    return _split_reviewable(files, max_files)[0]
 
 
 def _split_diff_by_file(diff_text: str) -> dict[str, str]:
@@ -128,13 +164,6 @@ def _split_diff_by_file(diff_text: str) -> dict[str, str]:
         chunks[current_file] = "".join(current_lines)
 
     return chunks
-
-
-# ---------------------------------------------------------------------------
-# Main entry point
-# ---------------------------------------------------------------------------
-
-MAX_CONTEXT_CHARS = 120_000  # rough token budget (~30k tokens)
 
 
 def _read_file_contents(files: list[str]) -> dict[str, str]:
@@ -171,6 +200,150 @@ def _build_review_payload(
     return "\n".join(parts)
 
 
+# ---------------------------------------------------------------------------
+# Batching: keep related files of one feature area in the same request
+# ---------------------------------------------------------------------------
+
+def _area_key(path: str) -> str:
+    """Feature area of a file, e.g. "portal/patients".
+
+    API route, library code and tests of the same feature map to the same
+    key, so the model sees e.g. a route together with the field list it
+    uses:
+      src/app/api/portal/patients/[id]/personal/route.ts -> portal/patients
+      src/lib/portal/patients/fields.ts                  -> portal/patients
+      __tests__/lib/portal/patients/fields.test.ts       -> portal/patients
+    """
+    dirs = path.split("/")[:-1]
+    while dirs and dirs[0] in _AREA_NOISE:
+        dirs.pop(0)
+    meaningful = [
+        d for d in dirs
+        if not (d.startswith("[") or (d.startswith("(") and d.endswith(")")))
+        and d not in _AREA_NOISE
+    ]
+    return "/".join(meaningful[:2]) or "(root)"
+
+
+def _plan_batches(
+    files: list[str],
+    file_diffs: dict[str, str],
+    file_contents: dict[str, str],
+    limit: int,
+) -> tuple[list[list[str]], set[str], list[tuple[str, str]]]:
+    """Group files into requests of at most *limit* characters.
+
+    Returns (batches, files sent without full content, skipped files with
+    reason). Files of one area stay together whenever the area fits into
+    one request.
+    """
+    diff_only: set[str] = set()
+    skipped: list[tuple[str, str]] = []
+    sizes: dict[str, int] = {}
+
+    for f in files:
+        full = len(_build_review_payload([f], file_diffs, file_contents))
+        if full <= limit:
+            sizes[f] = full
+            continue
+        only_diff = len(_build_review_payload([f], file_diffs, {}))
+        if only_diff <= limit:
+            sizes[f] = only_diff
+            diff_only.add(f)
+        else:
+            skipped.append((f, f"zu groß ({only_diff} Zeichen Diff)"))
+
+    groups: dict[str, list[str]] = {}
+    for f in sorted(sizes, key=lambda p: (_area_key(p), p)):
+        groups.setdefault(_area_key(f), []).append(f)
+
+    batches: list[list[str]] = []
+    current: list[str] = []
+    current_size = 0
+
+    def flush() -> None:
+        nonlocal current, current_size
+        if current:
+            batches.append(current)
+        current, current_size = [], 0
+
+    for group in groups.values():
+        group_size = sum(sizes[f] for f in group)
+        if current_size + group_size <= limit:
+            current.extend(group)
+            current_size += group_size
+            continue
+        flush()
+        if group_size <= limit:
+            current, current_size = list(group), group_size
+            continue
+        # Area larger than one request: split it, files in path order.
+        for f in group:
+            if current_size + sizes[f] > limit:
+                flush()
+            current.append(f)
+            current_size += sizes[f]
+    flush()
+
+    return batches, diff_only, skipped
+
+
+# ---------------------------------------------------------------------------
+# Reporting
+# ---------------------------------------------------------------------------
+
+PR_COMMENT_MARKER = "<!-- ai-code-review -->"
+
+_ICONS = {"critical": "🚨", "warning": "⚠️", "info": "ℹ️"}
+
+
+def _format_pr_comment(
+    findings: list[Finding],
+    summaries: list[str],
+    not_reviewed: list[tuple[str, str]],
+    diff_only: set[str],
+    model: str,
+    commit_sha: str,
+    batch_count: int,
+) -> str:
+    counts = {s: sum(1 for f in findings if f.severity == s) for s in Severity}
+    lines = [
+        PR_COMMENT_MARKER,
+        "## AI Code Review",
+        "",
+        f"Modell `{model}` · Commit `{commit_sha[:10]}` · {batch_count} Anfrage(n) · "
+        f"🚨 {counts[Severity.CRITICAL]} · ⚠️ {counts[Severity.WARNING]} · ℹ️ {counts[Severity.INFO]}",
+        "",
+    ]
+    for s in summaries:
+        lines.append(f"> {s}")
+    if summaries:
+        lines.append("")
+
+    order = {Severity.CRITICAL: 0, Severity.WARNING: 1, Severity.INFO: 2}
+    for f in sorted(findings, key=lambda x: (order[x.severity], x.file, x.line or 0)):
+        loc = f"{f.file}:{f.line}" if f.line else f.file
+        lines.append(f"- {_ICONS[f.severity.value]} **{f.severity.value}** `{loc}`  ")
+        lines.append(f"  {f.message}")
+    if not findings:
+        lines.append("Keine Findings.")
+
+    if not_reviewed:
+        lines += ["", f"### ❗ Nicht geprüft ({len(not_reviewed)})", ""]
+        lines += [f"- `{path}`: {reason}" for path, reason in not_reviewed]
+    if diff_only:
+        lines += ["", f"<details><summary>Nur Diff, ohne vollständige Datei ({len(diff_only)})</summary>", ""]
+        lines += [f"- `{p}`" for p in sorted(diff_only)]
+        lines += ["", "</details>"]
+
+    lines += ["", "_Automatisch erstellt; ersetzt kein menschliches Review._"]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Main entry point
+# ---------------------------------------------------------------------------
+
 def run() -> None:
     """Execute a full AI code review and handle findings."""
     config = load_config()
@@ -178,6 +351,7 @@ def run() -> None:
     fail_on = Severity(config["fail_on"])
     create_fix_prs = config["create_fix_prs"]
     max_files = int(config["max_files"])
+    limit = int(config["max_context_chars"])
 
     # Gather diff
     print("\n=== AI Code Review ===\n")
@@ -185,10 +359,17 @@ def run() -> None:
     branch = _get_current_branch()
     print(f"Commit:  {commit_sha[:10]}")
     print(f"Branch:  {branch}")
+    print(f"Model:   {model}")
 
     changed_files = get_changed_files()
-    reviewable = _filter_files(changed_files, max_files)
+    reviewable, overflow = _split_reviewable(
+        changed_files, max_files, config.get("skip_patterns")
+    )
     print(f"Changed: {len(changed_files)} files, reviewing: {len(reviewable)}")
+
+    not_reviewed: list[tuple[str, str]] = [
+        (f, f"über max_files ({max_files})") for f in overflow
+    ]
 
     if not reviewable:
         print("No reviewable files changed – skipping review.")
@@ -196,34 +377,44 @@ def run() -> None:
 
     full_diff = get_commit_diff()
     file_diffs = _split_diff_by_file(full_diff)
-    file_contents = _read_file_contents(reviewable)
+    diff_only_cfg = config.get("diff_only_patterns")
+    file_contents = _read_file_contents(
+        [f for f in reviewable if not _matches(f, diff_only_cfg)]
+    )
     print(f"Read full content of {len(file_contents)} file(s) for context")
 
-    # Review each file (or batch if small enough)
+    batches, diff_only, too_large = _plan_batches(
+        reviewable, file_diffs, file_contents, limit
+    )
+    not_reviewed.extend(too_large)
+    review_contents = {k: v for k, v in file_contents.items() if k not in diff_only}
+
     all_findings: list[Finding] = []
     summaries: list[str] = []
+    failed_batches = 0
 
-    # Try to review as a single batch first
-    payload = _build_review_payload(reviewable, file_diffs, file_contents)
-
-    if len(payload) <= MAX_CONTEXT_CHARS:
-        print(f"\nReviewing all files in a single batch ({len(payload)} chars)...")
-        result = review_diff(payload, model=model)
+    for i, batch in enumerate(batches, 1):
+        payload = _build_review_payload(batch, file_diffs, review_contents)
+        areas = sorted({_area_key(f) for f in batch})
+        print(
+            f"\nRequest {i}/{len(batches)}: {len(batch)} file(s), "
+            f"{len(payload)} chars, areas: {', '.join(areas)}"
+        )
+        try:
+            result: ReviewResponse = review_diff(
+                payload,
+                model=model,
+                project_context=config.get("project_context"),
+                language=config.get("language"),
+                reasoning_effort=config.get("reasoning_effort"),
+            )
+        except Exception as exc:
+            failed_batches += 1
+            print(f"  Review request failed: {exc}")
+            not_reviewed.extend((f, "Anfrage fehlgeschlagen") for f in batch)
+            continue
         all_findings.extend(result.findings)
         summaries.append(result.summary)
-    else:
-        # Chunk per file
-        for filename in reviewable:
-            file_payload = _build_review_payload(
-                [filename], file_diffs, file_contents
-            )
-            if len(file_payload) > MAX_CONTEXT_CHARS:
-                print(f"  Skipping {filename} (too large: {len(file_payload)} chars)")
-                continue
-            print(f"\nReviewing {filename} ({len(file_payload)} chars)...")
-            result = review_diff(file_payload, model=model)
-            all_findings.extend(result.findings)
-            summaries.append(result.summary)
 
     # --- Report results ---
     overall_summary = " | ".join(summaries) if summaries else "No findings."
@@ -237,11 +428,11 @@ def run() -> None:
     print(f"  Critical: {len(critical)}")
     print(f"  Warning:  {len(warnings)}")
     print(f"  Info:     {len(infos)}")
+    print(f"  Not reviewed: {len(not_reviewed)}")
     print(f"{'=' * 50}\n")
 
-    # Log all findings
     for f in all_findings:
-        icon = {"critical": "🚨", "warning": "⚠️", "info": "ℹ️"}[f.severity.value]
+        icon = _ICONS[f.severity.value]
         loc = f"{f.file}:{f.line}" if f.line else f.file
         print(f"  {icon} [{f.severity.value.upper()}] {loc}")
         print(f"    {f.message}")
@@ -249,8 +440,25 @@ def run() -> None:
             print(f"    Fix: {f.suggested_fix[:120]}...")
         print()
 
-    # Create GitHub issue for critical findings
-    if critical:
+    for path, reason in not_reviewed:
+        print(f"  ❗ NOT REVIEWED {path}: {reason}")
+
+    # PR comment (all severities, plus files that were not reviewed)
+    commented = False
+    pr_number = get_pr_number()
+    if config.get("pr_comment", True) and pr_number:
+        body = _format_pr_comment(
+            all_findings, summaries, not_reviewed, diff_only,
+            model, commit_sha, len(batches),
+        )
+        try:
+            upsert_pr_comment(pr_number, body, PR_COMMENT_MARKER)
+            commented = True
+        except Exception as exc:
+            print(f"  Failed to post PR comment: {exc}")
+
+    # Issue for critical findings, unless they are already on the PR
+    if critical and not commented:
         print("Creating GitHub issue for critical findings...")
         try:
             post_summary_issue(all_findings, overall_summary, commit_sha)
@@ -268,15 +476,17 @@ def run() -> None:
                 print(f"  Failed to create PR for {finding.file}: {exc}")
 
     # Determine exit code
-    should_fail = any(f.severity.value <= fail_on.value for f in critical)
+    should_fail = bool(critical)
     if fail_on == Severity.WARNING:
         should_fail = should_fail or bool(warnings)
 
     if should_fail:
-        print("\n❌ Pipeline FAILED – critical findings detected.")
+        print("\n❌ Pipeline FAILED – blocking findings detected.")
         sys.exit(1)
-    else:
-        print("\n✅ Review passed – no blocking findings.")
+    if failed_batches:
+        print(f"\n❌ Review incomplete – {failed_batches} request(s) failed.")
+        sys.exit(1)
+    print("\n✅ Review passed – no blocking findings.")
 
 
 if __name__ == "__main__":

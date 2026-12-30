@@ -67,7 +67,7 @@ Bei jedem Push auf `main` läuft das Review automatisch.
   with:
     openai_api_key: ${{ secrets.OPENAI_API_KEY }}
     github_token: ${{ secrets.GITHUB_TOKEN }}
-    model: gpt-4o-mini       # günstigeres Model
+    model: gpt-6.2-sol     # Modell fest vorgeben (sonst .ai-review.yml)
     fail_on: warning          # auch bei Warnings failen
     create_fix_prs: "false"   # keine automatischen Fix-PRs
 ```
@@ -75,14 +75,35 @@ Bei jedem Push auf `main` läuft das Review automatisch.
 ### Via `.ai-review.yml` (im Ziel-Repo)
 
 ```yaml
-model: gpt-4o
+model: gpt-6.2-sol        # Standard, wenn nichts gesetzt ist
+reasoning_effort: medium    # nur fuer Reasoning-Modelle: low | medium | high
 fail_on: critical
 create_fix_prs: true
-max_files: 50
+max_files: 300              # darueber hinaus: im PR-Kommentar als "Nicht geprueft"
+max_context_chars: 300000   # Zeichen je Anfrage (Diff + volle Dateien)
 language: de
+pr_comment: true            # Ergebnis als ein Kommentar im PR (wird je Push aktualisiert)
+skip_patterns:              # gar nicht pruefen (fnmatch, "*" passt auch auf "/")
+  - "src/generated/*"
+diff_only_patterns:         # nur den Diff schicken, nicht die ganze Datei
+  - "src/lib/i18n/messages/*"
+project_context: |
+  Rollen, Vertrauensgrenzen und Sicherheitsregeln der App.
+  Wird an den System-Prompt angehaengt.
 ```
 
-Action-Inputs haben Vorrang vor der Datei-Konfiguration.
+Action-Inputs haben Vorrang vor der Datei-Konfiguration, aber nur, wenn sie
+im Workflow gesetzt sind. Ohne `model:` im Workflow gilt das Modell aus der
+Datei.
+
+### Grosse PRs
+
+Passt der PR nicht in eine Anfrage, werden die Dateien nach Fachbereich
+gruppiert (z. B. `src/app/api/portal/patients/**`, `src/lib/portal/patients/**`
+und die zugehoerigen Tests landen zusammen in einer Anfrage). Dateien, die
+nicht geprueft werden konnten, stehen im PR-Kommentar und im Log.
+
+Fuer den PR-Kommentar braucht der Workflow `pull-requests: write`.
 
 ## Severity-Level
 

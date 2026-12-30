@@ -209,7 +209,7 @@ Das Herzstück des Systems. Steuert den gesamten Review-Ablauf.
 | `DEFAULT_CONFIG` | dict | Standard-Konfiguration (Model, Fail-On, etc.) |
 | `SKIP_EXTENSIONS` | set | Dateiendungen die ignoriert werden (.lock, .png, .svg, ...) |
 | `SKIP_PATHS` | set | Pfade die ignoriert werden (.github/workflows) |
-| `MAX_CONTEXT_CHARS` | 120.000 | Max. Payload-Größe (~30k Tokens) |
+| `max_context_chars` (Config) | 300.000 | Max. Zeichen je Anfrage (~75k Tokens) |
 
 #### Funktionen
 
@@ -218,7 +218,10 @@ Das Herzstück des Systems. Steuert den gesamten Review-Ablauf.
 | `load_config()` | Lädt Konfig aus `.ai-review.yml` → überschrieben durch ENV-Variablen (INPUT_*) |
 | `_get_current_branch()` | Aktueller Git Branch via `git rev-parse` |
 | `_get_commit_sha()` | Aktueller Commit SHA via `git rev-parse HEAD` |
-| `_filter_files(files, max_files)` | Filtert Binaries, Lockfiles, Workflows; begrenzt auf max_files |
+| `_split_reviewable(files, max_files)` | Filtert Binaries, Lockfiles, Workflows; liefert (geprüft, über max_files) |
+| `_area_key(path)` | Fachbereich einer Datei, z. B. `portal/patients` für Route, Lib und Test |
+| `_plan_batches(...)` | Teilt Dateien in Anfragen auf, Dateien eines Fachbereichs bleiben zusammen |
+| `_format_pr_comment(...)` | Baut den PR-Kommentar inkl. Liste nicht geprüfter Dateien |
 | `_split_diff_by_file(diff_text)` | Splittet Unified Diff in Dict {Dateiname: Diff-Chunk} |
 | `_read_file_contents(files)` | Liest den vollständigen Inhalt jeder geänderten Datei |
 | `_build_review_payload(files, diffs, contents)` | Baut strukturierten Payload (Diff + Full Content) pro Datei |
@@ -234,11 +237,13 @@ Das Herzstück des Systems. Steuert den gesamten Review-Ablauf.
 5. Diff holen + nach Dateien splitten
 6. Vollständige Dateiinhalte lesen
 7. Review-Payload bauen (Diff + Full Content)
-8. Payload an OpenAI senden
-   - Wenn Payload ≤ 120k Chars: alles als ein Batch
-   - Wenn größer: pro Datei einzeln reviewen
+8. Anfragen planen (_plan_batches) und an OpenAI senden (Responses API, store=False)
+   - Passt alles in max_context_chars: eine Anfrage
+   - Sonst: nach Fachbereich gruppiert; zu große Dateien nur mit Diff,
+     noch größere als "nicht geprüft" vermerkt
 9. Findings nach Severity sortieren + loggen
-10. Bei Critical: GitHub Issue erstellen
+10. Im PR: ein Kommentar mit allen Findings und nicht geprüften Dateien
+    (wird bei jedem Push aktualisiert); außerhalb eines PRs bei Critical ein Issue
 11. Bei Warning + suggested_fix: Fix-PR erstellen
 12. Bei Critical: sys.exit(1) → Pipeline schlägt fehl
 ```
@@ -261,7 +266,7 @@ Definiert die Composite Action mit:
 |-------|----------|---------|-------------|
 | `openai_api_key` | ja | – | OpenAI API Key |
 | `github_token` | ja | – | GitHub Token für Issues/PRs |
-| `model` | nein | `gpt-4o` | OpenAI Modell |
+| `model` | nein | leer | OpenAI Modell; leer = `.ai-review.yml` bzw. `gpt-6.2-sol` |
 | `fail_on` | nein | `critical` | Ab welcher Severity die Pipeline fehlschlägt |
 | `create_fix_prs` | nein | `true` | Ob Fix-PRs erstellt werden sollen |
 
@@ -327,20 +332,27 @@ Minimaler GitHub Actions Workflow, der in ein Ziel-Repo kopiert wird. Enthält:
 
 | Option | Typ | Default | Beschreibung |
 |--------|-----|---------|-------------|
-| `model` | string | `gpt-5.2-codex` | OpenAI Modell |
+| `model` | string | `gpt-6.2-sol` | OpenAI Modell |
 | `fail_on` | string | `critical` | `critical` oder `warning` |
 | `create_fix_prs` | bool | `true` | Automatische Fix-PRs erstellen |
 | `review_rules` | string | `all` | Welche Review-Kategorien (aktuell nicht differenziert) |
-| `max_files` | int | `50` | Max. Anzahl Dateien pro Review |
-| `language` | string | `de` | Sprache der Findings (aktuell nicht differenziert) |
+| `max_files` | int | `300` | Max. Anzahl Dateien pro Review, Rest erscheint als "nicht geprüft" |
+| `max_context_chars` | int | `300000` | Max. Zeichen je Anfrage |
+| `language` | string | `de` | Sprache von Summary und Findings |
+| `project_context` | string | leer | App-spezifische Rollen und Sicherheitsregeln, wird an den System-Prompt angehängt |
+| `reasoning_effort` | string | `medium` | Nur Reasoning-Modelle: `low`, `medium`, `high` |
+| `pr_comment` | bool | `true` | Ergebnis als Kommentar im PR |
+| `skip_patterns` | list | `[]` | Glob-Muster für Dateien, die nicht geprüft werden |
+| `diff_only_patterns` | list | `[]` | Glob-Muster für Dateien, von denen nur der Diff geschickt wird (z. B. große Übersetzungsdateien) |
 
 ### Beispiel `.ai-review.yml`
 
 ```yaml
-model: gpt-4o-mini
+model: gpt-6.2-sol
 fail_on: warning
 create_fix_prs: false
-max_files: 20
+project_context: |
+  Patienten sehen nur eigene Daten. Login-E-Mail nur mit Bestätigung änderbar.
 ```
 
 ---
@@ -439,7 +451,7 @@ Die Tests decken alle internen Funktionen ab. Externe API-Calls (OpenAI, GitHub)
 | **Workflow-Dateien** | `.github/workflows/*` werden komplett übersprungen, da `GITHUB_TOKEN` keine Workflows ändern darf |
 | **Fix-PR Qualität** | `suggested_fix` von GPT ersetzt die gesamte Datei – kein Line-Level-Patching |
 | **Nur letzter Commit** | Es wird nur `HEAD~1..HEAD` analysiert – Force-Pushes mit mehreren Commits werden nicht vollständig erfasst |
-| **Token-Limit** | Bei sehr großen Dateien (>120k Chars) wird die Datei übersprungen |
+| **Token-Limit** | Dateien über `max_context_chars` werden nur mit Diff geprüft oder, wenn auch der zu groß ist, als "nicht geprüft" gemeldet |
 | **Kein Caching** | Jeder Push triggert eine volle Review – keine inkrementelle Analyse |
 | **Kosten** | Jeder Push verursacht OpenAI API-Kosten (abhängig von Dateigröße und Modell) |
 
