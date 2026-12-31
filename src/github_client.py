@@ -5,7 +5,7 @@ import os
 import subprocess
 import uuid
 
-from github import Github
+from github import Github, GithubException
 
 from .models import Finding, Severity
 
@@ -78,8 +78,12 @@ def upsert_pr_comment(
             continue
         try:
             comment.edit(body)
-        except Exception as exc:
-            print(f"  Could not update {comment.html_url}: {exc}")
+        except GithubException as exc:
+            # Deleted in the meantime: look further / create a new one.
+            # Anything else is raised, so no second comment is created.
+            if exc.status != 404:
+                raise
+            print(f"  Comment {comment.html_url} is gone, continuing")
             continue
         print(f"  Updated PR comment: {comment.html_url}")
         return comment.html_url

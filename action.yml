@@ -44,5 +44,7 @@ runs:
         INPUT_FAIL_ON: ${{ inputs.fail_on }}
         INPUT_CREATE_FIX_PRS: ${{ inputs.create_fix_prs }}
         PYTHONPATH: ${{ github.action_path }}
-      run: python -m src --action-path ${{ github.action_path }}
+      # -P: do not put the working directory (the checked-out PR) on
+      # sys.path, so a "src" package in the PR can never shadow this action.
+      run: python -P -m src --action-path ${{ github.action_path }}
       working-directory: ${{ github.workspace }}

@@ -418,11 +418,20 @@ class TestLimits:
         files = [f"src/lib/area/f{i}.ts" for i in range(5)]
         diffs, contents = _payload_inputs(files, 300)
         one = len(_build_review_payload([files[0]], diffs, contents))
-        limit = 2 * one + 2  # two sections + separator, counted conservatively
+        limit = 2 * one + 1  # exactly two sections + one separator
         batches, _, _ = _plan_batches(files, diffs, contents, limit=limit)
         for batch in batches:
             assert len(_build_review_payload(batch, diffs, contents)) <= limit
         assert max(len(b) for b in batches) == 2
+
+    def test_section_exactly_at_limit_keeps_full_content(self):
+        files = ["src/a/x.ts"]
+        diffs = {files[0]: "+change"}
+        contents = {files[0]: "content"}
+        limit = len(_build_review_payload(files, diffs, contents))
+        batches, diff_only, skipped = _plan_batches(files, diffs, contents, limit=limit)
+        assert batches == [files]
+        assert not diff_only and not skipped
 
     def test_comment_is_capped(self):
         from src.reviewer import MAX_COMMENT_CHARS
@@ -435,6 +444,19 @@ class TestLimits:
         assert len(body) <= MAX_COMMENT_CHARS
         assert "gekürzt" in body
         assert body.startswith(PR_COMMENT_MARKER)
+
+    def test_config_note_and_unreviewed_count_survive_capping(self):
+        findings = [
+            Finding(severity=Severity.WARNING, file=f"f{i}.ts", line=i, message="x" * 500)
+            for i in range(300)
+        ]
+        body = _format_pr_comment(
+            findings, [], [("big.ts", "zu groß")], set(), "m", "0123456789", 1,
+            config_changed=True,
+        )
+        assert "gekürzt" in body
+        assert ".ai-review.yml" in body
+        assert "1 nicht geprüft" in body
 
 
 class TestUpsertPrComment:
@@ -467,6 +489,37 @@ class TestUpsertPrComment:
         issue = mock_repo.return_value.get_issue.return_value
         issue.get_comments.return_value = [self._comment("someone", PR_COMMENT_MARKER)]
 
+        upsert_pr_comment(1, "new", PR_COMMENT_MARKER)
+        issue.create_comment.assert_called_once_with("new")
+
+
+class TestUpsertErrors:
+    def _own(self, exc=None):
+        c = MagicMock()
+        c.user.login = "github-actions[bot]"
+        c.body = PR_COMMENT_MARKER
+        if exc:
+            c.edit.side_effect = exc
+        return c
+
+    @patch("src.github_client._get_repo")
+    def test_other_errors_are_raised_without_second_comment(self, mock_repo):
+        from github import GithubException
+        from src.github_client import upsert_pr_comment
+
+        issue = mock_repo.return_value.get_issue.return_value
+        issue.get_comments.return_value = [self._own(GithubException(500, "boom", None))]
+        with pytest.raises(GithubException):
+            upsert_pr_comment(1, "new", PR_COMMENT_MARKER)
+        issue.create_comment.assert_not_called()
+
+    @patch("src.github_client._get_repo")
+    def test_deleted_comment_leads_to_new_one(self, mock_repo):
+        from github import GithubException
+        from src.github_client import upsert_pr_comment
+
+        issue = mock_repo.return_value.get_issue.return_value
+        issue.get_comments.return_value = [self._own(GithubException(404, "gone", None))]
         upsert_pr_comment(1, "new", PR_COMMENT_MARKER)
         issue.create_comment.assert_called_once_with("new")
 

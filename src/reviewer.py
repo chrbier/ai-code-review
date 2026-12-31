@@ -244,12 +244,11 @@ def _plan_batches(
     sizes: dict[str, int] = {}
 
     for f in files:
-        # +1: sections are joined with "\n" in _build_review_payload
-        full = len(_build_review_payload([f], file_diffs, file_contents)) + 1
+        full = len(_build_review_payload([f], file_diffs, file_contents))
         if full <= limit:
             sizes[f] = full
             continue
-        only_diff = len(_build_review_payload([f], file_diffs, {})) + 1
+        only_diff = len(_build_review_payload([f], file_diffs, {}))
         if only_diff <= limit:
             sizes[f] = only_diff
             diff_only.add(f)
@@ -270,11 +269,15 @@ def _plan_batches(
             batches.append(current)
         current, current_size = [], 0
 
+    def added(size: int) -> int:
+        # Sections are joined with "\n": one separator per additional section.
+        return size + (1 if current else 0)
+
     for group in groups.values():
-        group_size = sum(sizes[f] for f in group)
-        if current_size + group_size <= limit:
+        group_size = sum(sizes[f] for f in group) + len(group) - 1
+        if current_size + added(group_size) <= limit:
+            current_size += added(group_size)
             current.extend(group)
-            current_size += group_size
             continue
         flush()
         if group_size <= limit:
@@ -282,10 +285,10 @@ def _plan_batches(
             continue
         # Area larger than one request: split it, files in path order.
         for f in group:
-            if current_size + sizes[f] > limit:
+            if current_size + added(sizes[f]) > limit:
                 flush()
+            current_size += added(sizes[f])
             current.append(f)
-            current_size += sizes[f]
     flush()
 
     return batches, diff_only, skipped
@@ -318,9 +321,17 @@ def _format_pr_comment(
         "## AI Code Review",
         "",
         f"Modell `{model}` · Commit `{commit_sha[:10]}` · {batch_count} Anfrage(n) · "
-        f"🚨 {counts[Severity.CRITICAL]} · ⚠️ {counts[Severity.WARNING]} · ℹ️ {counts[Severity.INFO]}",
+        f"🚨 {counts[Severity.CRITICAL]} · ⚠️ {counts[Severity.WARNING]} · ℹ️ {counts[Severity.INFO]}"
+        + (f" · ❗ {len(not_reviewed)} nicht geprüft" if not_reviewed else ""),
         "",
     ]
+    if config_changed:
+        lines += [
+            "⚙️ Dieser PR ändert `.ai-review.yml`. Das Review lief bereits mit der "
+            "geänderten Konfiguration (Prompt-Kontext, Muster, Grenzen); bitte die "
+            "Änderung selbst prüfen.",
+            "",
+        ]
     for s in summaries:
         lines.append(f"> {s}")
     if summaries:
@@ -342,13 +353,6 @@ def _format_pr_comment(
         lines += [f"- `{p}`" for p in sorted(diff_only)]
         lines += ["", "</details>"]
 
-    if config_changed:
-        lines += [
-            "",
-            "⚙️ Dieser PR ändert `.ai-review.yml`. Das Review lief bereits mit der "
-            "geänderten Konfiguration (Prompt-Kontext, Muster, Grenzen); bitte die "
-            "Änderung selbst prüfen.",
-        ]
     footer = "\n\n_Automatisch erstellt; ersetzt kein menschliches Review._"
     body = "\n".join(lines)
     if len(body) + len(footer) > MAX_COMMENT_CHARS:
