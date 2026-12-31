@@ -60,15 +60,29 @@ def upsert_pr_comment(
     """Create the review comment on the PR, or update the previous one.
 
     The comment carrying *marker* is reused, so each push updates one comment
-    instead of adding a new one. Needs `pull-requests: write`.
+    instead of adding a new one. Only comments written by the review's own
+    identity are reused: github-actions[bot] for GITHUB_TOKEN, or the login
+    in AI_REVIEW_COMMENT_AUTHOR when the action runs with another token.
+    Needs `pull-requests: write`.
     """
+    allowed = {"github-actions[bot]"}
+    if os.environ.get("AI_REVIEW_COMMENT_AUTHOR"):
+        allowed.add(os.environ["AI_REVIEW_COMMENT_AUTHOR"])
+
     repo = _get_repo(token)
     issue = repo.get_issue(pr_number)
     for comment in issue.get_comments():
-        if marker in (comment.body or ""):
+        if marker not in (comment.body or ""):
+            continue
+        if not comment.user or comment.user.login not in allowed:
+            continue
+        try:
             comment.edit(body)
-            print(f"  Updated PR comment: {comment.html_url}")
-            return comment.html_url
+        except Exception as exc:
+            print(f"  Could not update {comment.html_url}: {exc}")
+            continue
+        print(f"  Updated PR comment: {comment.html_url}")
+        return comment.html_url
     comment = issue.create_comment(body)
     print(f"  Created PR comment: {comment.html_url}")
     return comment.html_url

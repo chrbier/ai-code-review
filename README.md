@@ -82,7 +82,7 @@ create_fix_prs: true
 max_files: 300              # darueber hinaus: im PR-Kommentar als "Nicht geprueft"
 max_context_chars: 300000   # Zeichen je Anfrage (Diff + volle Dateien)
 language: de
-pr_comment: true            # Ergebnis als ein Kommentar im PR (wird je Push aktualisiert)
+pr_comment: true            # Kommentar im PR, nur bei pull_request-Ereignissen (nicht bei push)
 skip_patterns:              # gar nicht pruefen (fnmatch, "*" passt auch auf "/")
   - "src/generated/*"
 diff_only_patterns:         # nur den Diff schicken, nicht die ganze Datei
@@ -92,9 +92,22 @@ project_context: |
   Wird an den System-Prompt angehaengt.
 ```
 
-Action-Inputs haben Vorrang vor der Datei-Konfiguration, aber nur, wenn sie
-im Workflow gesetzt sind. Ohne `model:` im Workflow gilt das Modell aus der
-Datei.
+Action-Inputs (`model`, `fail_on`, `create_fix_prs`) haben Vorrang vor der
+Datei-Konfiguration, aber nur, wenn sie im Workflow gesetzt sind. Fehlen sie,
+gilt der Wert aus `.ai-review.yml`, sonst der Standard des Tools.
+
+### PR-Kommentar
+
+Der Kommentar entsteht nur, wenn der Workflow auf `pull_request` laeuft; bei
+`push` gibt es keine PR-Nummer. Er wird bei jedem neuen Push auf den PR
+aktualisiert. Wiederverwendet werden nur Kommentare von `github-actions[bot]`
+(bzw. dem Login in der Umgebungsvariable `AI_REVIEW_COMMENT_AUTHOR`, wenn mit
+einem anderen Token gearbeitet wird). Im PR ist ein Merge-Commit ohne Branch
+ausgecheckt, deshalb dort `create_fix_prs: "false"` setzen. PRs aus Forks
+erhalten keine Secrets; dort laeuft das Review nicht.
+
+`.ai-review.yml` wird aus dem geprueften Stand gelesen. Aendert ein PR die
+Datei, weist der Kommentar darauf hin.
 
 ### Grosse PRs
 

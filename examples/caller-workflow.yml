@@ -7,6 +7,10 @@ on:
   push:
     branches: [main]
     # Add more branches as needed, e.g.: [main, develop]
+  # Review with PR comment before merging (recommended). Then also set
+  # create_fix_prs: "false" below, the PR checkout has no branch to fix.
+  # pull_request:
+  #   branches: [main]
 
 permissions:
   contents: write

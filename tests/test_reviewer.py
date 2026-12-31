@@ -401,10 +401,74 @@ class TestPrComment:
         assert "Nicht geprüft (1)" in body and "`c.ts`" in body
         assert "`d.ts`" in body
 
+    def test_comment_flags_changed_config(self):
+        body = _format_pr_comment([], [], [], set(), "m", "0123456789", 1, config_changed=True)
+        assert ".ai-review.yml" in body
+        plain = _format_pr_comment([], [], [], set(), "m", "0123456789", 1)
+        assert ".ai-review.yml" not in plain
+
     def test_comment_without_findings(self):
         body = _format_pr_comment([], [], [], set(), "m", "0123456789", 1)
         assert "Keine Findings." in body
         assert "Nicht geprüft" not in body
+
+
+class TestLimits:
+    def test_batch_never_exceeds_limit(self):
+        files = [f"src/lib/area/f{i}.ts" for i in range(5)]
+        diffs, contents = _payload_inputs(files, 300)
+        one = len(_build_review_payload([files[0]], diffs, contents))
+        limit = 2 * one + 2  # two sections + separator, counted conservatively
+        batches, _, _ = _plan_batches(files, diffs, contents, limit=limit)
+        for batch in batches:
+            assert len(_build_review_payload(batch, diffs, contents)) <= limit
+        assert max(len(b) for b in batches) == 2
+
+    def test_comment_is_capped(self):
+        from src.reviewer import MAX_COMMENT_CHARS
+
+        findings = [
+            Finding(severity=Severity.WARNING, file=f"f{i}.ts", line=i, message="x" * 500)
+            for i in range(300)
+        ]
+        body = _format_pr_comment(findings, [], [], set(), "m", "0123456789", 1)
+        assert len(body) <= MAX_COMMENT_CHARS
+        assert "gekürzt" in body
+        assert body.startswith(PR_COMMENT_MARKER)
+
+
+class TestUpsertPrComment:
+    def _comment(self, login, body):
+        c = MagicMock()
+        c.user.login = login
+        c.body = body
+        return c
+
+    @patch("src.github_client._get_repo")
+    def test_foreign_comment_with_marker_is_not_edited(self, mock_repo, monkeypatch):
+        from src.github_client import upsert_pr_comment
+
+        monkeypatch.delenv("AI_REVIEW_COMMENT_AUTHOR", raising=False)
+        foreign = self._comment("someone", PR_COMMENT_MARKER + " copied")
+        own = self._comment("github-actions[bot]", PR_COMMENT_MARKER + " old")
+        issue = mock_repo.return_value.get_issue.return_value
+        issue.get_comments.return_value = [foreign, own]
+
+        upsert_pr_comment(1, "new", PR_COMMENT_MARKER)
+        foreign.edit.assert_not_called()
+        own.edit.assert_called_once_with("new")
+        issue.create_comment.assert_not_called()
+
+    @patch("src.github_client._get_repo")
+    def test_creates_comment_when_none_of_ours(self, mock_repo, monkeypatch):
+        from src.github_client import upsert_pr_comment
+
+        monkeypatch.delenv("AI_REVIEW_COMMENT_AUTHOR", raising=False)
+        issue = mock_repo.return_value.get_issue.return_value
+        issue.get_comments.return_value = [self._comment("someone", PR_COMMENT_MARKER)]
+
+        upsert_pr_comment(1, "new", PR_COMMENT_MARKER)
+        issue.create_comment.assert_called_once_with("new")
 
 
 class TestPrNumber:

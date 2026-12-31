@@ -267,8 +267,8 @@ Definiert die Composite Action mit:
 | `openai_api_key` | ja | – | OpenAI API Key |
 | `github_token` | ja | – | GitHub Token für Issues/PRs |
 | `model` | nein | leer | OpenAI Modell; leer = `.ai-review.yml` bzw. `gpt-6.2-sol` |
-| `fail_on` | nein | `critical` | Ab welcher Severity die Pipeline fehlschlägt |
-| `create_fix_prs` | nein | `true` | Ob Fix-PRs erstellt werden sollen |
+| `fail_on` | nein | leer | Ab welcher Severity die Pipeline fehlschlägt; leer = `.ai-review.yml` bzw. `critical` |
+| `create_fix_prs` | nein | leer | Ob Fix-PRs erstellt werden sollen; leer = `.ai-review.yml` bzw. `true` |
 
 **Steps:**
 1. Python 3.12 einrichten

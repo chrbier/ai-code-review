@@ -14,13 +14,13 @@ inputs:
     required: false
     default: ""
   fail_on:
-    description: "Minimum severity to fail the pipeline (critical or warning)"
+    description: "Minimum severity to fail the pipeline (critical or warning). Empty: .ai-review.yml, else critical."
     required: false
-    default: "critical"
+    default: ""
   create_fix_prs:
-    description: "Create fix PRs for warnings with suggested fixes"
+    description: "Create fix PRs for warnings with suggested fixes. Empty: .ai-review.yml, else true."
     required: false
-    default: "true"
+    default: ""
 
 runs:
   using: "composite"

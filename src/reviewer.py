@@ -56,6 +56,8 @@ SKIP_PATHS = {
     ".github/workflows",  # GITHUB_TOKEN cannot modify workflow files
 }
 
+CONFIG_FILE = ".ai-review.yml"
+
 # Leading path segments that say nothing about the feature area.
 _AREA_NOISE = {
     "src", "app", "api", "lib", "libs", "__tests__", "tests", "test",
@@ -70,7 +72,7 @@ def load_config() -> dict:
     highest priority, but only when they are set to a non-empty value.
     """
     config = dict(DEFAULT_CONFIG)
-    config_path = Path(".ai-review.yml")
+    config_path = Path(CONFIG_FILE)
     if config_path.exists():
         with open(config_path, encoding="utf-8") as f:
             user_config = yaml.safe_load(f) or {}
@@ -242,11 +244,12 @@ def _plan_batches(
     sizes: dict[str, int] = {}
 
     for f in files:
-        full = len(_build_review_payload([f], file_diffs, file_contents))
+        # +1: sections are joined with "\n" in _build_review_payload
+        full = len(_build_review_payload([f], file_diffs, file_contents)) + 1
         if full <= limit:
             sizes[f] = full
             continue
-        only_diff = len(_build_review_payload([f], file_diffs, {}))
+        only_diff = len(_build_review_payload([f], file_diffs, {})) + 1
         if only_diff <= limit:
             sizes[f] = only_diff
             diff_only.add(f)
@@ -293,6 +296,8 @@ def _plan_batches(
 # ---------------------------------------------------------------------------
 
 PR_COMMENT_MARKER = "<!-- ai-code-review -->"
+# GitHub rejects comments over 65,536 characters.
+MAX_COMMENT_CHARS = 60_000
 
 _ICONS = {"critical": "🚨", "warning": "⚠️", "info": "ℹ️"}
 
@@ -305,6 +310,7 @@ def _format_pr_comment(
     model: str,
     commit_sha: str,
     batch_count: int,
+    config_changed: bool = False,
 ) -> str:
     counts = {s: sum(1 for f in findings if f.severity == s) for s in Severity}
     lines = [
@@ -336,8 +342,23 @@ def _format_pr_comment(
         lines += [f"- `{p}`" for p in sorted(diff_only)]
         lines += ["", "</details>"]
 
-    lines += ["", "_Automatisch erstellt; ersetzt kein menschliches Review._"]
-    return "\n".join(lines)
+    if config_changed:
+        lines += [
+            "",
+            "⚙️ Dieser PR ändert `.ai-review.yml`. Das Review lief bereits mit der "
+            "geänderten Konfiguration (Prompt-Kontext, Muster, Grenzen); bitte die "
+            "Änderung selbst prüfen.",
+        ]
+    footer = "\n\n_Automatisch erstellt; ersetzt kein menschliches Review._"
+    body = "\n".join(lines)
+    if len(body) + len(footer) > MAX_COMMENT_CHARS:
+        note = (
+            "\n\n… gekürzt: Der Kommentar wäre länger als GitHub erlaubt. "
+            "Alle Findings und nicht geprüften Dateien stehen im Log des Jobs."
+        )
+        cut = body.rfind("\n", 0, MAX_COMMENT_CHARS - len(footer) - len(note))
+        body = body[: max(cut, 0)] + note
+    return body + footer
 
 
 # ---------------------------------------------------------------------------
@@ -366,6 +387,12 @@ def run() -> None:
         changed_files, max_files, config.get("skip_patterns")
     )
     print(f"Changed: {len(changed_files)} files, reviewing: {len(reviewable)}")
+    # The config is read from the checked-out PR. A PR could change the
+    # prompt context or skip patterns for its own review; it could equally
+    # change the workflow, so this is made visible rather than prevented.
+    config_changed = CONFIG_FILE in changed_files
+    if config_changed:
+        print(f"Note: this change modifies {CONFIG_FILE}; reviewed with the new config.")
 
     not_reviewed: list[tuple[str, str]] = [
         (f, f"über max_files ({max_files})") for f in overflow
@@ -447,9 +474,10 @@ def run() -> None:
     commented = False
     pr_number = get_pr_number()
     if config.get("pr_comment", True) and pr_number:
+        unreviewed_paths = {p for p, _ in not_reviewed}
         body = _format_pr_comment(
-            all_findings, summaries, not_reviewed, diff_only,
-            model, commit_sha, len(batches),
+            all_findings, summaries, not_reviewed, diff_only - unreviewed_paths,
+            model, commit_sha, len(batches), config_changed,
         )
         try:
             upsert_pr_comment(pr_number, body, PR_COMMENT_MARKER)
@@ -485,6 +513,9 @@ def run() -> None:
         sys.exit(1)
     if failed_batches:
         print(f"\n❌ Review incomplete – {failed_batches} request(s) failed.")
+        sys.exit(1)
+    if not batches:
+        print("\n❌ Review incomplete – no file could be reviewed (all too large).")
         sys.exit(1)
     print("\n✅ Review passed – no blocking findings.")
 
